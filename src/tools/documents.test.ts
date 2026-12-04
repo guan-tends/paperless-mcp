@@ -843,3 +843,195 @@ describe("nullable foreign keys can still be cleared (#138)", () => {
   });
 
 });
+
+// ---------------------------------------------------------------------------
+// search_passages -- correctness fixes ported from the upstream branch.
+//
+// Four defects, each measured before it was fixed and each pinned here so it
+// cannot return. They share one property: every one of them was SILENT. The
+// tool returned a well-formed response, the schema validated, and the caller
+// got either a passage containing no hit or a passage with no identity.
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds a minimal API stub whose search returns one document with the given
+ * content, plus a recorder so a test can assert what reached the query string.
+ */
+function createPassageApi(content: string) {
+  const queries: string[] = [];
+  const document = {
+    id: 42,
+    title: "Passage Source",
+    content,
+    __search_hit__: { score: 1, highlights: "", note_highlights: "", rank: 1 },
+  };
+  const api = {
+    getDocuments: async (query: string) => {
+      queries.push(query);
+      return {
+        count: 1,
+        next: null,
+        previous: null,
+        all: [42],
+        results: [document],
+      };
+    },
+    getCorrespondents: async () => ({ results: [] }),
+    getDocumentTypes: async () => ({ results: [] }),
+    getTags: async () => ({ results: [] }),
+    getCustomFields: async () => ({ results: [] }),
+  } as unknown as PaperlessAPI;
+  return { api, queries };
+}
+
+describe("search_passages correctness", () => {
+  test("caps max_passages at five, the contract issue #158 states", async () => {
+    // The schema advertised 20 while the tool truncated to whatever the caller
+    // asked for up to that bound, so a caller who read the spec and asked for
+    // eight got a schema-valid request the tool quietly punished.
+    const { api } = createPassageApi("x".repeat(400) + " target " + "y".repeat(400));
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: { query: "target", max_passages: 8 },
+      })) as CallToolResult;
+      assert.ok(
+        result.isError,
+        "max_passages above five must be REFUSED, not silently truncated"
+      );
+    });
+  });
+
+  test("accepts max_passages at the documented bound of five", async () => {
+    const { api } = createPassageApi("x".repeat(400) + " target " + "y".repeat(400));
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: { query: "target", max_passages: 5 },
+      })) as CallToolResult;
+      assert.ok(!result.isError, parseToolText(result)?.error);
+    });
+  });
+
+  test("an explicit page_size inside paperless_filters does not collide", async () => {
+    // The handler injected `page_size: args.page_size ?? maxPassages`
+    // unconditionally. buildDocumentQueryString rejects a filter named twice, so
+    // a caller who set page_size through paperless_filters got
+    // "Duplicate filter 'page_size'" -- an error about a value they set ONCE.
+    const { api, queries } = createPassageApi("x".repeat(200) + " target " + "y".repeat(200));
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: { query: "target", paperless_filters: { page_size: 7 } },
+      })) as CallToolResult;
+      assert.ok(
+        !result.isError,
+        "a page_size supplied once must not be reported as a duplicate: " +
+          parseToolText(result)?.error
+      );
+      assert.equal(queries.length, 1);
+      assert.match(queries[0], /page_size=7/, "the caller's page_size must reach the wire");
+      // And it must appear exactly once -- a duplicate is what threw.
+      assert.equal(
+        (queries[0].match(/page_size=/g) || []).length,
+        1,
+        "page_size must appear once in the query string: " + queries[0]
+      );
+    });
+  });
+
+  test("rejects a SCALAR fields filter that omits content", async () => {
+    // paperlessFiltersSchema accepts a scalar for any filter key, and a scalar
+    // may be a comma-separated list. An array-only guard let `fields:
+    // "id,title"` through, Paperless returned no content, and every passage
+    // came back empty with no error to explain it.
+    const { api, queries } = createPassageApi("x".repeat(200) + " target ");
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: { query: "target", paperless_filters: { fields: "id,title" } },
+      })) as CallToolResult;
+      assert.ok(result.isError, "a scalar fields filter without content must be refused");
+      assert.equal(queries.length, 0, "the request must be refused BEFORE it is sent");
+    });
+  });
+
+  test("rejects a fields filter carrying content but omitting id and title", async () => {
+    // `fields: ["content"]` passed the old guard. The builder then produced
+    // { id: undefined, title: undefined } and JSON.stringify dropped both keys,
+    // so the caller received a passage it could not identify or read back.
+    const { api, queries } = createPassageApi("x".repeat(200) + " target ");
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: { query: "target", paperless_filters: { fields: ["content"] } },
+      })) as CallToolResult;
+      assert.ok(result.isError, "content alone yields a passage with no identity");
+      const text = JSON.stringify(parseToolText(result));
+      assert.match(text, /id/, "the error must name the missing id: " + text);
+      assert.match(text, /title/, "the error must name the missing title: " + text);
+      assert.equal(queries.length, 0);
+    });
+  });
+
+  test("accepts a fields filter with content, id and title, and carries them through", async () => {
+    // The complement. A guard that refused every `fields` selection would
+    // satisfy both refusals above while breaking the documented feature.
+    const { api, queries } = createPassageApi("x".repeat(200) + " target ");
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: {
+          query: "target",
+          paperless_filters: { fields: ["id", "title", "content"] },
+        },
+      })) as CallToolResult;
+      assert.ok(!result.isError, parseToolText(result)?.error);
+      assert.equal(queries.length, 1);
+      const parsed = parseToolText(result);
+      assert.equal(parsed.passages.length, 1);
+      assert.equal(parsed.passages[0].id, 42, "the passage must keep its document id");
+      assert.equal(parsed.passages[0].title, "Passage Source");
+      assert.equal(parsed.passages[0].content_available, true);
+    });
+  });
+
+  test("an unfetched document reports content_available false, not empty text", async () => {
+    // Content is absent when a fields filter excludes it. Coercing that to ""
+    // produced content_length 0 and an empty passage, which reads as a genuinely
+    // empty document. content_available is the discriminator.
+    const { api } = createPassageApi(undefined as unknown as string);
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: { query: "target" },
+      })) as CallToolResult;
+      assert.ok(!result.isError, parseToolText(result)?.error);
+      const parsed = parseToolText(result);
+      assert.equal(
+        parsed.passages[0].content_available,
+        false,
+        "an absent content field must be reported as unavailable"
+      );
+    });
+  });
+
+  test("an astral HTML entity in a highlight decodes to the real character", async () => {
+    // String.fromCharCode truncates a code point above U+FFFF to one BMP unit,
+    // so "&#x1F600;" decoded to a broken half-character and the window had no
+    // anchor. fromCodePoint is the instrument.
+    const { api } = createPassageApi("x".repeat(300) + " \u{1F600} target " + "y".repeat(300));
+    await withDocumentClient(api, async (client) => {
+      const result = (await client.callTool({
+        name: "search_passages",
+        arguments: { query: "target" },
+      })) as CallToolResult;
+      assert.ok(!result.isError, parseToolText(result)?.error);
+      const parsed = parseToolText(result);
+      assert.ok(
+        parsed.passages[0].passage.includes("target"),
+        "the window must still land on the hit beside an astral character"
+      );
+    });
+  });
+});

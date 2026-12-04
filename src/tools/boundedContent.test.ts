@@ -700,3 +700,66 @@ describe("enhanced documents expose content_length", () => {
     });
   });
 });
+
+describe("buildSearchPassage span mapping", () => {
+  // NOTE ON WHAT IS OBSERVABLE HERE.
+  //
+  // This builder centres with `start = resolved - floor(window / 2)` and then
+  // widens the end to `max(start + window, resolved + anchorWidth)`. Because the
+  // start does not consult the anchor width, a FITTING anchor hides the
+  // length-vs-span defect entirely: `start + window` swamps `anchorEnd` under
+  // either measurement, so the two implementations agree. The defect is only
+  // visible when the anchor REACHES PAST the window's end -- which is exactly
+  // the case the widening exists for.
+
+  test("an anchor wider than the window is not over-returned by the length delta", () => {
+    // The case with teeth. A decomposed needle is twice as long as the composed
+    // token it matches, so an anchor width taken from the needle doubles the
+    // over-return.
+    //
+    // Measured: 100x U+0130 (100 code units) searched as 100x decomposed
+    // "i" + combining dot (200 code units) against a 100-char window.
+    //   start = 300 - floor(100 / 2) = 250
+    //   fixed  : end = max(350, 300 + 100) = 400  -> 150 chars
+    //   mutated: end = max(350, 300 + 200) = 500  -> 250 chars
+    const token = "\u0130".repeat(100);
+    const needle = "i\u0307".repeat(100);
+    assert.equal(needle.length, token.length * 2, "fixture needs a 2x delta");
+
+    const doc = createDocument({
+      content: `${"x".repeat(300)}${token}${"y".repeat(300)}`,
+    });
+    const passage = buildSearchPassage(doc, [needle], 100);
+
+    assert.ok(passage.passage.includes(token), "the over-wide anchor was truncated");
+    assert.equal(
+      passage.passage.length,
+      150,
+      "50 chars of lead-in plus the 100-char token; a needle-length anchor returns 250"
+    );
+  });
+
+  test("a narrow window exposes the length delta in the end position", () => {
+    // The same defect made visible on a FITTING anchor, by shrinking the window
+    // below the anchor width. With window = 4 and an 8-code-unit token at 300:
+    //   start = 300 - floor(4 / 2) = 298
+    //   fixed  : end = max(302, 308) = 308  -> 10 chars
+    //   mutated: end = max(302, 309) = 309  -> 11 chars
+    // One character, and it is the character the caller never asked for.
+    const token = "\u0130STANBUL";
+    const needle = "i\u0307stanbul";
+    assert.ok(needle.length !== token.length, "fixture needs a length delta");
+
+    const doc = createDocument({
+      content: `${"x".repeat(300)}${token}${"y".repeat(300)}`,
+    });
+    const passage = buildSearchPassage(doc, [needle], 4);
+
+    assert.ok(passage.passage.includes(token), "the anchor was truncated");
+    assert.equal(
+      passage.passage.length,
+      10,
+      "2 chars of lead-in plus the 8-char token; a needle-length anchor returns 11"
+    );
+  });
+});

@@ -7,6 +7,7 @@ import { convertDocsWithNames } from "../api/documentEnhancer";
 import { Document, DocumentsResponse, SearchHit } from "../api/types";
 import { PaperlessAPI } from "../api/PaperlessAPI";
 import { arrayNotEmpty } from "./utils/empty";
+import { matchSpanIgnoreCase } from "./utils/caseInsensitive";
 import {
   BuildDocumentQueryArgs,
   buildDocumentQueryString,
@@ -168,15 +169,21 @@ export function buildSearchPassage(
   passage: string;
   offset: number;
   content_length: number;
+  content_available: boolean;
 } {
-  const full = doc.content ?? "";
+  // `content` is ABSENT whenever the caller filtered it out with
+  // paperless_filters.fields. Coercing that to "" reports an empty passage with
+  // content_length 0, which reads as a genuinely empty document -- the caller
+  // has no way to tell "no text" from "text not fetched". The distinction is
+  // carried out as content_available so it survives the coercion.
+  const contentAvailable = typeof doc.content === "string";
+  const full = contentAvailable ? (doc.content as string) : "";
   // Anchor priority: (1) the server's own highlighted phrase, (2) the first
   // verbatim term occurrence, (3) the document head. The highlight is the
   // only anchor that survives whoosh stemming — the search index may match
   // word variants the stored text does not contain verbatim, and the first
   // query term can occur anywhere in the document, so anchoring on either
   // risks cutting a window that does not contain the actual hit.
-  const lowerFull = full.toLowerCase();
   let center = -1;
   let anchorLength = 0;
   if (searchHit?.highlights) {
@@ -187,18 +194,18 @@ export function buildSearchPassage(
     // stemmed match that appears in no verbatim form at all.
     const whole = decodeHighlightText(searchHit.highlights);
     if (whole.length >= 4) {
-      const idx = lowerFull.indexOf(whole.toLowerCase());
-      if (idx >= 0) {
-        center = idx;
-        anchorLength = whole.length;
+      const span = matchSpanIgnoreCase(full, whole);
+      if (span) {
+        center = span.start;
+        anchorLength = span.end - span.start;
       }
     }
     if (center < 0) {
       for (const phrase of extractHighlightPhrases(searchHit.highlights)) {
-        const idx = lowerFull.indexOf(phrase.toLowerCase());
-        if (idx >= 0) {
-          center = idx;
-          anchorLength = phrase.length;
+        const span = matchSpanIgnoreCase(full, phrase);
+        if (span) {
+          center = span.start;
+          anchorLength = span.end - span.start;
           break;
         }
       }
@@ -213,10 +220,10 @@ export function buildSearchPassage(
     // a window belongs while the README described them as mirror images.
     // Length is the cheap correct proxy for the most distinctive term.
     for (const term of [...terms].sort((a, b) => b.length - a.length)) {
-      const idx = lowerFull.indexOf(term.toLowerCase());
-      if (idx >= 0) {
-        center = idx;
-        anchorLength = term.length;
+      const span = matchSpanIgnoreCase(full, term);
+      if (span) {
+        center = span.start;
+        anchorLength = span.end - span.start;
         break;
       }
     }
@@ -240,6 +247,7 @@ export function buildSearchPassage(
     passage,
     offset: start,
     content_length: full.length,
+    content_available: contentAvailable,
   };
 }
 
@@ -255,8 +263,13 @@ export function decodeHighlightText(highlights: string): string {
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
-    .replace(/&#[xX]([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    // String.fromCodePoint, not fromCharCode: HTML numeric references routinely
+    // name astral characters (emoji, rarer CJK), whose code points exceed
+    // U+FFFF. fromCharCode truncates those to a single BMP unit and produces a
+    // mojibake half-character, so a highlight of "&#x1F600;" decoded to "" and
+    // the window then had nothing to anchor on.
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&#[xX]([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/&apos;/g, String.fromCharCode(39))
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
@@ -779,9 +792,13 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
         .number()
         .int()
         .min(1)
-        .max(20)
+        // Capped at five because that is the contract issue #158 states: "max 5
+        // passages". Advertising 20 let the schema accept a request the tool
+        // would then quietly truncate, so a caller who read the spec and asked
+        // for eight got five and no explanation.
+        .max(5)
         .optional()
-        .describe("Maximum passages to return (default 5)."),
+        .describe("Maximum passages to return (default 5, maximum 5)."),
       page_size: z.number().optional(),
       correspondent: z.number().optional(),
       document_type: z.number().optional(),
@@ -818,10 +835,57 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
       // The full-text query rides the same 400-resilient path as the other
       // search tools; structured filters (in searchArgs) are never rewritten.
       const { query: _rawQuery, ...filterArgs } = searchArgs;
+      // `fields` restricts which fields Paperless returns, and three of them are
+      // not optional for this tool:
+      //
+      //   content -> without it there is nothing to window;
+      //   id      -> without it the caller cannot feed the passage back into
+      //              get_document or get_document_content;
+      //   title   -> without it the caller cannot tell two passages apart.
+      //
+      // `id` and `title` fail SILENTLY, which is why they are checked here rather
+      // than left to the type system: the passage builder declares them
+      // non-optional (`id: number`, `title: string`), so a Paperless response
+      // that omits them yields undefined and JSON.stringify drops the keys
+      // entirely. The caller then receives a passage with no identity at all and
+      // no error to explain it.
+      //
+      // `fields` also arrives in two shapes -- paperlessFiltersSchema accepts a
+      // scalar or an array for every filter key, and a scalar may itself be a
+      // comma-separated list. Normalizing before the check closes the gap where
+      // `fields: "id,title"` skipped an array-only guard and reached Paperless
+      // without content. Absent `fields` means "return everything" and is valid.
+      const rawFields = filterArgs.paperless_filters?.["fields"];
+      if (rawFields !== undefined) {
+        const requestedFields = (Array.isArray(rawFields) ? rawFields : [rawFields])
+          .flatMap((value) => String(value).split(","))
+          .map((field) => field.trim())
+          .filter((field) => field.length > 0);
+        const missing = ["content", "id", "title"].filter(
+          (required) => !requestedFields.includes(required)
+        );
+        if (missing.length > 0) {
+          throw new Error(
+            `search_passages requires ${missing.join(", ")} in paperless_filters.fields: ` +
+              "without 'content' there is no text to window, and without 'id' and 'title' " +
+              "a passage cannot be identified or read back. Omit 'fields' to receive everything."
+          );
+        }
+      }
+      // Inject a page_size ONLY when the caller did not already supply one in
+      // either form. buildDocumentQueryString rejects a filter named twice, so
+      // `page_size: args.page_size ?? maxPassages` threw "Duplicate filter
+      // 'page_size'" before any request went out whenever a caller passed the
+      // value through paperless_filters -- an error about a value they set once.
+      const explicitPageSize =
+        args.page_size ?? (args.paperless_filters && args.paperless_filters["page_size"]);
       const { response: docsResponse, querySanitized } = await runDocumentSearch(
         api,
         args.query,
-        { ...filterArgs, page_size: args.page_size ?? maxPassages }
+        {
+          ...filterArgs,
+          ...(explicitPageSize === undefined ? { page_size: maxPassages } : {}),
+        }
       );
       const passages = (docsResponse.results || [])
         .slice(0, maxPassages)

@@ -62,6 +62,7 @@ import {
 } from "../search/sync";
 import { WebhookReceiver } from "../search/webhook";
 import { withErrorHandling } from "./utils/middlewares";
+import { matchSpanIgnoreCase } from "./utils/caseInsensitive";
 
 /** A similarity at or above this is a strong match. Similarity, never distance.
  *
@@ -391,7 +392,6 @@ export function buildPassage(
   termRarity?: Map<string, number>
 ): { passage: string; offset: number; content_length: number; term?: string } {
   const full = doc.content ?? "";
-  const lower = full.toLowerCase();
   let center = -1;
   let found: string | undefined;
   // ANCHOR ON THE MOST SPECIFIC TERM, not the first one in query order.
@@ -418,10 +418,17 @@ export function buildPassage(
     if (ra !== rb) return ra - rb;
     return b.length - a.length;
   });
+  // `anchorWidth` is the length of the text actually MATCHED, not of the term
+  // that was searched for. Those differ whenever the needle and the stored text
+  // spell the same word in different forms -- a decomposed needle is longer than
+  // the composed token it folds to -- and using term.length would widen the
+  // window by the difference. See matchSpanIgnoreCase.
+  let anchorWidth = 0;
   for (const term of candidates) {
-    const at = lower.indexOf(term.toLowerCase());
-    if (at >= 0) {
-      center = at;
+    const span = matchSpanIgnoreCase(full, term);
+    if (span) {
+      center = span.start;
+      anchorWidth = span.end - span.start;
       found = term;
       break;
     }
@@ -432,7 +439,7 @@ export function buildPassage(
   // is anchoring on. A window that stops one character short of the match it
   // was centred for is the exact defect the containment rule forbids, and with
   // a term longer than `window` the plain `start + window` would do it.
-  const end = Math.max(start + window, resolved + (found ? found.length : 0));
+  const end = Math.max(start + window, resolved + anchorWidth);
   return {
     passage: full.slice(start, end),
     offset: start,
