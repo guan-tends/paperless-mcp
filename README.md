@@ -275,7 +275,9 @@ get_document_content({ id: 123, offset: 8000, max_chars: 8000 })
 Requests above the inline budget (`PAPERLESS_MCP_MAX_INLINE_CHARS`, default 20000) fail with the document size and a hint toward offset reads or the `download_document` resource — never a silent slice, never an unbounded return. The response always carries `content_length`, `truncated`, and `has_more` so callers can page deterministically.
 
 #### search_passages
-Search documents full-text and return **bounded text passages around each hit** instead of whole documents. Each window is anchored on the server's own highlighted phrase (falling back to the **longest matching query term**, then the document head), so the returned passage contains the actual hit even when the search index stemmed a word variant that does not appear verbatim in the stored text. Returns the document id, title, score, offset, `content_length`, and the highlighted snippet.
+Search documents full-text and return **bounded text passages around each hit** instead of whole documents. Each window is anchored on the server's own highlighted phrase (falling back to the **longest matching query term**, then the document head), so the returned passage contains the actual hit even when the search index stemmed a word variant that does not appear verbatim in the stored text. Returns the document id, title, score, offset, `content_length`, `content_available`, and the highlighted snippet.
+
+`content_available` is `false` when the response carried no `content` field -- for example a `paperless_filters.fields` selection that excluded it. That is different from a document whose extracted text is genuinely empty, which reports `content_length: 0` with `content_available: true`. A `fields` selection must include `content`, `id` and `title`, or the request is refused before it is sent: without `content` there is nothing to window, and without `id` and `title` a passage cannot be identified or read back.
 
 ⚠️ **This tool and `semantic_search` rank their fallback anchor differently, on purpose.** `semantic_search` orders candidates by corpus **rarity**, because it holds the index. This tool has no index access and never will, so it uses term **length** as its proxy. When the server's highlight resolves — which is the common case here — neither fallback runs and the two agree exactly.
 
@@ -284,11 +286,11 @@ Queries that the server rejects with an opaque HTTP 400 (django-watson rejects s
 Parameters:
 - query: Search query string (same syntax as `query_documents`)
 - window (optional): Characters per passage (default 800, range 200–4000)
-- max_passages (optional): Maximum passages to return (default 5, cap 20)
+- max_passages (optional): Maximum passages to return (default 5, maximum 5)
 
 ```typescript
 search_passages({ query: "invoice 2024" })
-// → { query: "invoice 2024", total_hits: 3, passages: [{ id, title, score, highlights, passage, offset, content_length }, ...] }
+// → { query: "invoice 2024", total_hits: 3, passages: [{ id, title, score, highlights, passage, offset, content_length, content_available }, ...] }
 
 search_passages({ query: "God's will" })
 // → { ..., query_sanitized: true, ... }  // apostrophe stripped on retry after a 400
