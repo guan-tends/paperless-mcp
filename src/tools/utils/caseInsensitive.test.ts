@@ -171,3 +171,90 @@ describe("matchSpanIgnoreCase", () => {
     assert.equal(haystack.slice(span.start, span.end), "\u0130");
   });
 });
+
+/**
+ * The simple-fold table.
+ *
+ * These are the cases where `toLowerCase` is not enough because the two strings
+ * being compared are already lowercase, or where its context sensitivity makes
+ * the same letter fold two different ways. Each one was a silent false negative
+ * before the table existed: the search said "not found" for a word that was
+ * plainly in the document.
+ */
+describe("the simple case fold", () => {
+  test("Greek final sigma matches capital sigma at a word end (the reported defect)", () => {
+    // SpecialCasing.txt maps capital sigma to FINAL sigma at word-end and MEDIAL
+    // sigma elsewhere. Folding per code point discards the lookahead and always
+    // takes the medial branch; a query typed the way the word appears carries
+    // final sigma, which is already lowercase and unmoved by `toLowerCase`.
+    const haystack = "\u039A\u039F\u03A3\u039C\u039F\u03A3"; // capital
+    const finalSigma = "\u03BA\u03BF\u03C3\u03BC\u03BF\u03C2"; // ends U+03C2
+    assert.equal(finalSigma.codePointAt(finalSigma.length - 1), 0x03c2, "fixture must end in FINAL sigma");
+    assert.equal(indexOfIgnoreCase(haystack, finalSigma), 0);
+  });
+
+  test("medial sigma still matches, so the fix did not trade one form for the other", () => {
+    // Fixing final sigma alone would regress this: the old per-code-point fold
+    // produced medial sigma and got THIS case right by accident.
+    const haystack = "\u039A\u039F\u03A3\u039C\u039F\u03A3";
+    const medialSigma = "\u03BA\u03BF\u03C3\u03BC\u03BF\u03C3"; // ends U+03C3
+    assert.equal(medialSigma.codePointAt(medialSigma.length - 1), 0x03c3);
+    assert.equal(indexOfIgnoreCase(haystack, medialSigma), 0);
+  });
+
+  test("LATIN SMALL LETTER LONG S matches ordinary s", () => {
+    // U+017F is already lowercase and is its own lowercase result, so no amount
+    // of lowercasing unifies it with U+0073. They are the same letter.
+    assert.equal(indexOfIgnoreCase("\u017Fong", "song"), 0);
+    assert.equal(indexOfIgnoreCase("Song", "\u017Fong"), 0);
+  });
+
+  test("MICRO SIGN matches GREEK SMALL LETTER MU", () => {
+    assert.equal(indexOfIgnoreCase("10\u00B5g", "10\u03BCg"), 0);
+  });
+
+  test("KELVIN SIGN matches ordinary k", () => {
+    // U+212A lowercases to U+006B, so this one works through the mapping;
+    // pinned because a table keyed on the wrong side of lowercasing breaks it.
+    assert.equal(indexOfIgnoreCase("\u212Aelvin", "kelvin"), 0);
+  });
+
+  test("ANGSTROM SIGN matches ring-above a", () => {
+    assert.equal(indexOfIgnoreCase("\u212B", "\u00E5"), 0);
+  });
+
+  test("a match after a final sigma still reports its TRUE offset", () => {
+    // The table must not disturb offset translation: four chars ahead of the
+    // hit, one of them a sigma. A folded-copy index would drift here.
+    const haystack = "\u03C2\u03C2\u03C2\u03C2target";
+    assert.equal(indexOfIgnoreCase(haystack, "TARGET"), 4);
+  });
+
+  test("the span of a final-sigma match covers the original code point", () => {
+    const haystack = "prefix \u039A\u039F\u03A3\u039C\u039F\u03A3 suffix";
+    const span = matchSpanIgnoreCase(haystack, "\u03BA\u03BF\u03C3\u03BC\u03BF\u03C2");
+    assert.notEqual(span, null);
+    assert.equal(span!.start, 7);
+    assert.equal(haystack.slice(span!.start, span!.end), "\u039A\u039F\u03A3\u039C\u039F\u03A3");
+  });
+
+  test("the table is 1:1 in code points, so no folded unit is ever dropped", () => {
+    // The table's defining property: simple fold never lengthens a string. The
+    // one UTF-16 WIDTH change (U+1DF95, two units -> U+00DF, one) is the sole
+    // reason the index map cannot be replaced by arithmetic.
+    const expanded = foldWithIndexMap("\u0130\u0130\u0130");
+    assert.equal(expanded.folded.length, 6, "each U+0130 expands to two folded units");
+    // The map holds ORIGINAL positions, one entry per FOLDED unit. Three U+0130
+    // occupy original positions 0, 1, 2 -- one UTF-16 unit each -- and each
+    // emits two folded units, so the map reads [0,0,1,1,2,2]. Writing
+    // [0,0,2,2,4,4] is the folded-position reading, and it is wrong: those are
+    // not indices into the string the caller slices.
+    assert.deepEqual(expanded.originalIndex, [0, 0, 1, 1, 2, 2]);
+
+    const contracted = foldWithIndexMap("\u{1DF95}");
+    assert.equal(contracted.folded, "\u00DF");
+    assert.equal(contracted.folded.length, 1);
+    assert.equal(contracted.originalIndex.length, 1);
+    assert.equal(contracted.originalIndex[0], 0, "the surviving unit maps to the pair's start");
+  });
+});
