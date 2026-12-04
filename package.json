@@ -3,6 +3,7 @@
   "version": "2.4.2",
   "description": "MCP server for Paperless-NGX with bounded content reads - ranged document windows and passage search so agents never flood their context.",
   "main": "build/index.js",
+  "types": "./build/index.d.ts",
   "bin": {
     "paperless-mcp": "build/index.js"
   },
@@ -67,5 +68,8 @@
     "@types/node": "^24.0.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.8.3"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2"
   }
 }

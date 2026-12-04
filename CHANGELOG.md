@@ -2,6 +2,29 @@
 
 ## 2.4.2
 
+### Three release-artifact defects found by the pre-publish gauntlet
+
+- **A stale packed tarball was being embedded inside the `.dxt`, inside the next
+  tarball.** `prepack` runs `dxt pack`, which sweeps the *working tree*, so a
+  `retiform-paperless-mcp-2.4.1.tgz` left behind by an earlier `npm pack` was
+  baked into `paperless-mcp.dxt` and then shipped inside the 2.4.2 tarball --
+  **37.0 MB unpacked against 2.4.1's 18.9 MB**, with a superseded release nested
+  two levels deep in a release that claims to supersede it. `*.tgz` and `*.dxt` are now in
+  `.dxtignore` -- the file that governs the bundle, since `dxt pack` reads the
+  filesystem and never reads `.gitignore` at all. Verified by planting a stale
+  tarball and confirming it stayed out: **19.0 MB**, against 2.4.1's 18.9 MB.
+
+- **`types` was missing from the published manifest.** 2.4.1 published
+  `types: ./build/index.d.ts`; no commit in this repo has ever carried that field,
+  so 2.4.2 would have silently dropped it and regressed type resolution for every
+  TypeScript consumer -- while the `.d.ts` files themselves shipped. Restored, and
+  now asserted in the artifact rather than trusted.
+
+- **`cross-spawn@7.0.6` (critical, prod path via `@modelcontextprotocol/sdk`) is
+  pinned to `^7.1.2` by an override.** Two Windows injection advisories,
+  `GHSA-ghv9-86vm-4v8m` and `GHSA-m6qr-m48x-3xhh`, both fixed within the same
+  major. `npm audit --omit=dev` goes from 1 critical to 0.
+
 ### Patch Changes
 
 - 2371e70: Fix four silent passage-correctness defects and two contract mismatches in

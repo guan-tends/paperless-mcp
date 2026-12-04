@@ -54,3 +54,11 @@ temp/
 eval/queries.json
 eval/live.mjs
 live3.mjs
+
+# ---- packed artifacts ------------------------------------------------------
+# Keeps a packed tarball out of `git status`, so it cannot be committed by
+# accident. NOTE: this does NOT keep it out of the .dxt -- `dxt pack` reads the
+# filesystem and ignores .gitignore entirely. The bundle-side rule is in
+# .dxtignore, and THAT is what prevents a stale tarball being nested inside the
+# next release.
+*.tgz

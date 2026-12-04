@@ -39,3 +39,12 @@ docs
 *.test.js
 *.test.d.ts
 __mocks__
+
+# ---- packed artifacts: the nesting trap ------------------------------------
+# A tarball left in the working tree by an earlier `npm pack` gets swept into
+# this bundle, which then gets swept into the NEXT tarball. 2.4.2 measured 37.0 MB
+# unpacked against 2.4.1's 18.9 MB for exactly this: a stale
+# retiform-paperless-mcp-2.4.1.tgz sat two levels deep inside a release that
+# claims to supersede it. `*.dxt` is here for the same reason one level up.
+*.tgz
+*.dxt
